@@ -1,0 +1,557 @@
+"""
+Mountain Heightmap Generator for Community Shaders Terrain Shadows.
+
+Skyrim casts sun shadows only from objects in the loaded 5x5 cell grid, so the shadow of a distant
+mountain appears piece by piece as you approach and shrinks as you walk away. Community Shaders
+Terrain Shadows works at any distance, but it reads a heightmap of the bare landscape: Skyrim's
+mountains are objects placed on top of the landscape, so they are not in it.
+
+This tool builds a heightmap with the mountains baked in:
+  * landscape   - from your terrain LOD   (meshes\\terrain\\<world>\\<world>.4.X.Y.btr, e.g. xLODGen)
+  * mountains   - from your object LOD    (meshes\\terrain\\<world>\\objects\\<world>.4.X.Y.bto, e.g. DynDOLOD)
+and writes it under the same file name as the heightmap Community Shaders ships, so it replaces
+it when your output mod has the higher priority.
+
+Only LOAD-ORDER LOOSE FILES are read (BSA archives are not). Run it through Mod Organizer 2 so it
+sees your whole load order. Rerun it whenever you regenerate xLODGen or DynDOLOD.
+
+How Community Shaders reads the heightmap (src/Features/TerrainShadows.cpp, ShadowUpdate.cs.hlsl):
+  name  <World>.Terrain.HeightMap.<x0>.<y0>.<x1>.<y1>.<zmin/8>.<zmax/8>.dds, cells of 4096 units,
+        bounds inclusive, 32 texels per cell (128 units per texel), row 0 = north;
+  value 0..1 = height -32767*8 .. +32767*8 game units; only mip 0 is used.
+The map CS ships is BC4-compressed, which leaves height steps of ~2056 units (~29 m); this tool
+writes uncompressed R16_UNORM.
+
+License: MIT.
+"""
+import argparse
+import os
+import re
+import struct
+import sys
+import time
+import zlib
+from pathlib import Path
+
+import numpy as np
+
+VERSION = '1.0.0'
+ERODE = 0  # texels; see erode(). 2 fixed self-shadowed towers but cut distant mountain shadows (tested in game)
+CELL = 4096.0
+STEP = 128.0
+ZFULL = 32767 * 8.0
+OBJ_WORDS = ('landscape\\mountains', 'landscape\\rocks', 'landscape\\cliffs', 'mountain', 'cliff', 'rock')
+NAME_RE = re.compile(r'^(?P<w>.+?)\.Terrain\.HeightMap\.(-?\d+)\.(-?\d+)\.(-?\d+)\.(-?\d+)\.(-?\d+)\.(-?\d+)\.dds$', re.I)
+
+
+# ---------------------------------------------------------------- NIF (.btr/.bto, Skyrim SE)
+def _str(d, i):
+    n = struct.unpack_from('<I', d, i)[0]
+    return d[i + 4:i + 4 + n].decode('latin1'), i + 4 + n
+
+
+def read_nif_shapes(path):
+    """Shapes of a LOD NIF: world-space vertices, triangles, shape name, diffuse texture path."""
+    d = Path(path).read_bytes()
+    i = d.index(b'\n') + 1
+    _ver, _endian, _uver, nblocks = struct.unpack_from('<IBII', d, i); i += 13
+    bsver = struct.unpack_from('<I', d, i)[0]; i += 4
+    for _ in range(3):
+        i += 1 + d[i]
+    nt = struct.unpack_from('<H', d, i)[0]; i += 2
+    types = []
+    for _ in range(nt):
+        s, i = _str(d, i); types.append(s)
+    bt = struct.unpack_from(f'<{nblocks}H', d, i); i += 2 * nblocks
+    bs = struct.unpack_from(f'<{nblocks}I', d, i); i += 4 * nblocks
+    ns, _ = struct.unpack_from('<II', d, i); i += 8
+    strs = []
+    for _ in range(ns):
+        s, i = _str(d, i); strs.append(s)
+    ng = struct.unpack_from('<I', d, i)[0]; i += 4 + 4 * ng
+    starts = []
+    for k in range(nblocks):
+        starts.append(i); i += bs[k]
+
+    blocks = {}
+    for k in range(nblocks):
+        t = types[bt[k]]; p = starts[k]
+        b = {'type': t}
+        if t in ('NiNode', 'BSMultiBoundNode', 'BSSubIndexTriShape', 'BSTriShape'):
+            name = struct.unpack_from('<i', d, p)[0]; p += 4
+            b['name'] = strs[name] if 0 <= name < len(strs) else ''
+            nex = struct.unpack_from('<I', d, p)[0]; p += 4 + 4 * nex
+            p += 8  # controller, flags
+            b['T'] = np.array(struct.unpack_from('<3f', d, p)); p += 12
+            b['R'] = np.array(struct.unpack_from('<9f', d, p)).reshape(3, 3); p += 36
+            b['S'] = struct.unpack_from('<f', d, p)[0]; p += 4
+            p += 4  # collision
+            if t in ('NiNode', 'BSMultiBoundNode'):
+                nc = struct.unpack_from('<I', d, p)[0]; p += 4
+                b['children'] = struct.unpack_from(f'<{nc}i', d, p)
+            else:
+                p += 16  # bounding sphere
+                _skin, shader, _alpha = struct.unpack_from('<3i', d, p); p += 12
+                desc = struct.unpack_from('<Q', d, p)[0]; p += 8
+                ntri, nvert = struct.unpack_from('<HH', d, p); p += 4
+                dsize = struct.unpack_from('<I', d, p)[0]; p += 4
+                vsize = (desc & 0xF) * 4
+                full = bool((desc >> 44) & 0x400) or bsver < 130  # SE always stores float positions
+                b['shader'] = shader
+                if dsize and nvert:
+                    raw = np.frombuffer(d, dtype=np.uint8, count=nvert * vsize, offset=p).reshape(nvert, vsize)
+                    if full:
+                        v = raw[:, :12].copy().view('<f4').reshape(nvert, 3).astype(np.float64)
+                    else:
+                        v = raw[:, :6].copy().view('<f2').reshape(nvert, 3).astype(np.float64)
+                    p += nvert * vsize
+                    b['verts'] = v
+                    b['tris'] = np.frombuffer(d, dtype='<u2', count=ntri * 3, offset=p).reshape(ntri, 3).astype(np.int64)
+        elif t == 'BSLightingShaderProperty':
+            p += 4  # shader type
+            p += 4  # name
+            nex = struct.unpack_from('<I', d, p)[0]; p += 4 + 4 * nex
+            p += 4 + 8 + 16  # controller, flags, uv offset/scale
+            b['texset'] = struct.unpack_from('<i', d, p)[0]
+        elif t == 'BSShaderTextureSet':
+            n = struct.unpack_from('<I', d, p)[0]; p += 4
+            tex = []
+            for _ in range(n):
+                s, p = _str(d, p); tex.append(s)
+            b['tex'] = tex
+        blocks[k] = b
+
+    shapes = []
+
+    def walk(k, M, T):
+        b = blocks.get(k)
+        if not b or 'T' not in b:
+            return
+        R = M @ (b['R'] * b['S'])
+        Tn = M @ b['T'] + T
+        if 'children' in b:
+            for c in b['children']:
+                if c >= 0:
+                    walk(c, R, Tn)
+        elif 'verts' in b:
+            sp = blocks.get(b['shader'], {})
+            ts = blocks.get(sp.get('texset', -1), {})
+            shapes.append({'name': b['name'], 'verts': b['verts'] @ R.T + Tn, 'tris': b['tris'],
+                           'tex': (ts.get('tex') or [''])[0]})
+
+    walk(0, np.eye(3), np.zeros(3))
+    return shapes
+
+
+# ---------------------------------------------------------------- raster
+class Grid:
+    def __init__(self, x0, y0, x1, y1):
+        self.x0, self.y0, self.x1, self.y1 = x0, y0, x1, y1
+        self.w = (x1 - x0 + 1) * 32
+        self.h = (y1 - y0 + 1) * 32
+        self.X0 = x0 * CELL
+        self.Ytop = (y1 + 1) * CELL
+
+    def raster_max(self, verts, tris, H, sample=64.0):
+        """Highest triangle point in each texel (triangles sampled every `sample` units)."""
+        if not len(tris):
+            return
+        P = verts[tris]
+        e = np.maximum.reduce([np.linalg.norm(P[:, 0] - P[:, 1], axis=1),
+                               np.linalg.norm(P[:, 1] - P[:, 2], axis=1),
+                               np.linalg.norm(P[:, 2] - P[:, 0], axis=1)])
+        k = np.clip(np.ceil(e / sample), 1, 400).astype(np.int64)
+        flat = H.reshape(-1)
+        for kk in np.unique(k):
+            sel = P[k == kk]
+            ii, jj = np.meshgrid(np.arange(kk + 1), np.arange(kk + 1), indexing='ij')
+            m = (ii + jj) <= kk
+            a = (ii[m] / kk)[None, :, None]; b = (jj[m] / kk)[None, :, None]
+            pts = (a * sel[:, None, 0] + b * sel[:, None, 1] + (1 - a - b) * sel[:, None, 2]).reshape(-1, 3)
+            for chunk in range(0, len(pts), 5_000_000):
+                q = pts[chunk:chunk + 5_000_000]
+                c = np.rint((q[:, 0] - self.X0) / STEP).astype(np.int64)
+                r = np.rint((self.Ytop - q[:, 1]) / STEP - 1).astype(np.int64)
+                ok = (c >= 0) & (c < self.w) & (r >= 0) & (r < self.h)
+                np.maximum.at(flat, r[ok] * self.w + c[ok], q[ok, 2])
+
+
+def erode(a, rad):
+    """Minimum over a (2*rad+1)^2 square (outside the array counts as -inf): shrinks objects by rad texels,
+    so walls and cliffs that face the sun are not shadowed by their own baked height."""
+    if rad <= 0:
+        return a
+    out = a.copy()
+    for axis in (0, 1):
+        src = out.copy()
+        for s in range(1, rad + 1):
+            for sh in (s, -s):
+                r = np.roll(src, sh, axis=axis)
+                if axis == 0:
+                    if sh > 0: r[:sh] = -np.inf
+                    else: r[sh:] = -np.inf
+                else:
+                    if sh > 0: r[:, :sh] = -np.inf
+                    else: r[:, sh:] = -np.inf
+                np.minimum(out, r, out=out)
+    return out
+
+
+def write_dds_r16(path, a):
+    h, w = a.shape
+    hdr = struct.pack('<4sIIIIIII44x', b'DDS ', 124, 0x1 | 0x2 | 0x4 | 0x8 | 0x1000 | 0x20000, h, w, w * 2, 0, 1)
+    pf = struct.pack('<II4s5I', 32, 0x4, b'DX10', 0, 0, 0, 0, 0)
+    caps = struct.pack('<5I', 0x1000, 0, 0, 0, 0)
+    dx10 = struct.pack('<5I', 56, 3, 0, 1, 0)  # DXGI_FORMAT_R16_UNORM, TEXTURE2D
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(hdr + pf + caps + dx10 + a.astype('<u2').tobytes())
+
+
+def write_png_gray(path, a8):
+    h, w = a8.shape
+    raw = b''.join(b'\x00' + a8[r].tobytes() for r in range(h))
+
+    def chunk(tag, data):
+        return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff)
+    path.write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 0, 0, 0, 0))
+                     + chunk(b'IDAT', zlib.compress(raw, 6)) + chunk(b'IEND', b''))
+
+
+# ---------------------------------------------------------------- data lookup
+def find_data_dir(arg):
+    if arg:
+        p = Path(arg)
+        return p / 'Data' if (p / 'Data').is_dir() and not (p / 'meshes').is_dir() else p
+    if sys.platform == 'win32':
+        try:
+            import winreg
+            for root, key in ((winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\WOW6432Node\Bethesda Softworks\Skyrim Special Edition'),
+                              (winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\Bethesda Softworks\Skyrim Special Edition')):
+                try:
+                    with winreg.OpenKey(root, key) as k:
+                        p = Path(winreg.QueryValueEx(k, 'installed path')[0]) / 'Data'
+                        if p.is_dir():
+                            return p
+                except OSError:
+                    pass
+        except ImportError:
+            pass
+    for p in (Path.cwd() / 'Data', Path.cwd()):
+        if (p / 'Skyrim.esm').is_file():
+            return p
+    sys.exit('Skyrim Data folder not found. Pass it with --data "<Skyrim Special Edition>\\Data".')
+
+
+def ci_dir(base, *parts):
+    """Case-insensitive sub-folder lookup (works through the MO2 virtual file system)."""
+    p = base
+    for part in parts:
+        if not p.is_dir():
+            return None
+        hit = next((c for c in p.iterdir() if c.name.lower() == part.lower() and c.is_dir()), None)
+        if hit is None:
+            return None
+        p = hit
+    return p
+
+
+def lod_files(folder, world, ext):
+    if folder is None:
+        return []
+    pre = (world + '.4.').lower()
+    out = []
+    for f in folder.iterdir():
+        n = f.name.lower()
+        if n.startswith(pre) and n.endswith(ext):
+            try:
+                cx, cy = map(int, f.name.split('.')[2:4])
+            except ValueError:
+                continue
+            out.append((cx, cy, f))
+    return sorted(out)
+
+
+def existing_heightmaps(data, world):
+    """All <world>.Terrain.HeightMap.*.dds that Community Shaders would load (both folders it scans)."""
+    found = []
+    terrain = ci_dir(data, 'textures', 'terrain')
+    if terrain is None:
+        return found
+    for sub in terrain.iterdir():
+        if not sub.is_dir():
+            continue
+        for f in sub.iterdir():
+            m = NAME_RE.match(f.name)
+            if m and m.group('w').lower() == world.lower():
+                found.append(f)
+    hm = ci_dir(data, 'textures', 'heightmaps')
+    if hm is not None:
+        for f in hm.iterdir():
+            m = NAME_RE.match(f.name)
+            if m and m.group('w').lower() == world.lower():
+                found.append(f)
+    return found
+
+
+# ---------------------------------------------------------------- buildings (DynDOLOD export)
+NATURAL_DIRS = {'rocks', 'mountains', 'ice', 'snowdrifts', 'dirtcliffs', 'tundra', 'volcanic', 'landscape',
+                'cliffs', 'glaciers', 'trees', 'plants', 'roads', 'lodgen'}
+NATURAL_WORDS = ('rock', 'mountain', 'cliff', 'glacier', 'iceberg', 'icefloe', 'boulder', 'volcanic')
+
+
+def is_natural(mesh):
+    m = mesh.lower().replace('/', '\\')
+    parts = m.split('\\')
+    return any(p in NATURAL_DIRS for p in parts[:-1]) or any(w in parts[-1] for w in NATURAL_WORDS)
+
+
+class Refs:
+    """Positions of all LOD objects from DynDOLOD's LODGen_SSE_Export_<World>.txt, natural or man-made."""
+    def __init__(self, path):
+        xs, ys, nat = [], [], []
+        for line in open(path, encoding='latin1'):
+            p = line.rstrip('\n').split('\t')
+            if len(p) < 14 or '=' in p[0]:
+                continue
+            try:
+                x, y = float(p[2]), float(p[3])
+            except ValueError:
+                continue
+            mesh = p[13] or p[12]
+            xs.append(x); ys.append(y); nat.append(is_natural(mesh))
+        self.xy = np.column_stack([xs, ys]) if xs else np.zeros((0, 2))
+        self.natural = np.array(nat, dtype=bool)
+        self.path = path
+
+    def near(self, x0, y0, x1, y1):
+        m = (self.xy[:, 0] >= x0) & (self.xy[:, 0] <= x1) & (self.xy[:, 1] >= y0) & (self.xy[:, 1] <= y1)
+        return self.xy[m], self.natural[m]
+
+
+def find_export(arg, world, data):
+    """DynDOLOD export file: a file, a DynDOLOD folder, or searched next to the game / this program."""
+    name = f'LODGen_SSE_Export_{world}.txt'
+    cands = []
+    if arg:
+        p = Path(arg)
+        cands += [p, p / name, p / 'Export' / name, p / 'Edit Scripts' / 'Export' / name]
+    else:
+        here = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve().parent
+        for base in {here.parent, here.parent.parent, data.parent.parent, Path('C:/Modding')}:
+            if base.is_dir():
+                cands += list(base.glob('*/Edit Scripts/Export/' + name))
+    for c in cands:
+        if c.is_file():
+            return c
+    return None
+
+
+def components(tris, nv):
+    """Connected pieces of a merged LOD shape: one label per triangle."""
+    lab = np.arange(nv)
+    flat = tris.reshape(-1)
+    while True:
+        m = lab[tris].min(1)
+        new = lab.copy()
+        np.minimum.at(new, flat, np.repeat(m, 3))
+        new = new[new]
+        if np.array_equal(new, lab):
+            break
+        lab = new
+    return np.unique(lab[tris[:, 0]], return_inverse=True)[1]
+
+
+def drop_buildings(verts, tris, refs):
+    """Triangles of the pieces whose nearest LOD object is man-made are removed."""
+    tl = components(tris, len(verts))
+    n = tl.max() + 1
+    cnt = np.bincount(tl, minlength=n)
+    cen = np.column_stack([np.bincount(tl, verts[tris[:, 0], k], minlength=n) / np.maximum(cnt, 1) for k in (0, 1)])
+    lo = np.full((n, 2), np.inf); hi = np.full((n, 2), -np.inf)
+    for k in range(3):
+        np.minimum.at(lo, tl, verts[tris[:, k], :2]); np.maximum.at(hi, tl, verts[tris[:, k], :2])
+    rxy, rnat = refs.near(lo[:, 0].min() - 2048, lo[:, 1].min() - 2048, hi[:, 0].max() + 2048, hi[:, 1].max() + 2048)
+    if not len(rxy):
+        return tris, 0
+    built = np.zeros(n, dtype=bool)
+    for a in range(0, n, 256):
+        c = cen[a:a + 256]
+        d = np.hypot(c[:, None, 0] - rxy[None, :, 0], c[:, None, 1] - rxy[None, :, 1])
+        j = d.argmin(1)
+        rad = np.hypot(*(hi[a:a + 256] - lo[a:a + 256]).T) / 2 + 512
+        built[a:a + 256] = (~rnat[j]) & (d[np.arange(len(j)), j] <= rad)
+    keep = ~built[tl]
+    return tris[keep], int(built.sum())
+
+
+# ---------------------------------------------------------------- build
+def build_world(data, world, out_dir, all_objects, preview, log, erode_px=ERODE, refs=None):
+    t0 = time.time()
+    tdir = ci_dir(data, 'meshes', 'terrain', world)
+    btr = lod_files(tdir, world, '.btr')
+    bto = lod_files(ci_dir(tdir, 'objects') if tdir else None, world, '.bto')
+    if not btr:
+        log(f'[{world}] No loose terrain LOD ({world}.4.*.btr) found. Generate terrain LOD with xLODGen '
+            f'(or use the prebuilt Vanilla file). Skipped.')
+        return False
+    if not bto:
+        log(f'[{world}] WARNING: no loose object LOD ({world}.4.*.bto). Generate object LOD with DynDOLOD; '
+            f'without it there are no mountains to bake.')
+
+    maps = existing_heightmaps(data, world)
+    target = None
+    for f in maps:
+        if f.parent.name.lower() == 'heightmaps' and f.parent.parent.name.lower() == 'terrain':
+            target = f  # the one Community Shaders ships: textures\terrain\HeightMaps
+    if target is None and maps:
+        target = maps[0]
+    others = [f for f in maps if target is not None and f.name.lower() != target.name.lower()]
+    if others:
+        log(f'[{world}] WARNING: Community Shaders will also load ' + ', '.join(str(f) for f in others)
+            + ' - CS picks one of the files for this world in no fixed order. Disable or hide the other files.')
+
+    if target is not None:
+        m = NAME_RE.match(target.name)
+        x0, y0, x1, y1, zlo, zhi = map(int, m.groups()[1:])
+        name = target.name
+    else:
+        xs = [c[0] for c in btr]; ys = [c[1] for c in btr]
+        x0, y0, x1, y1 = min(xs), min(ys), max(xs) + 3, max(ys) + 3
+        zlo = zhi = None
+        name = None
+        log(f'[{world}] No Community Shaders heightmap found for this world: bounds taken from the terrain LOD.')
+
+    g = Grid(x0, y0, x1, y1)
+    land = np.full((g.h, g.w), -np.inf)
+    for cx, cy, f in btr:
+        for s in read_nif_shapes(f):
+            if s['name'].lower() != 'land':
+                continue  # flat water planes have no name
+            v = s['verts'].copy()
+            v[:, 0] += cx * CELL; v[:, 1] += cy * CELL  # .btr vertices are relative to the block corner
+            g.raster_max(v, s['tris'], land)
+    valid = np.isfinite(land)
+    if not valid.any():
+        log(f'[{world}] Terrain LOD does not cover the heightmap bounds. Skipped.')
+        return False
+
+    obj = np.full((g.h, g.w), -np.inf)
+    used = skipped = buildings = 0
+    for _cx, _cy, f in bto:
+        for s in read_nif_shapes(f):
+            tex = s['tex'].lower()
+            landscape_tex = any(wd in tex for wd in OBJ_WORDS)
+            if all_objects or 'largeref' in s['name'].lower() or landscape_tex:
+                tris = s['tris']
+                if refs is not None and not landscape_tex and not all_objects:
+                    tris, nb = drop_buildings(s['verts'], tris, refs)
+                    buildings += nb
+                g.raster_max(s['verts'], tris, obj); used += 1
+            else:
+                skipped += 1
+
+    obj = erode(obj, erode_px)
+    floor = float(land[valid].min())
+    base = np.where(valid, land, floor)
+    raised = np.isfinite(obj) & (obj > base)
+    out = np.where(raised, obj, base)
+
+    if name is None:
+        zlo = int(np.floor(out.min() / 8)); zhi = int(np.ceil(out.max() / 8))
+        name = f'{world}.Terrain.HeightMap.{x0}.{y0}.{x1}.{y1}.{zlo}.{zhi}.dds'
+    raw = np.rint((np.clip(out, -ZFULL, ZFULL) + ZFULL) / (2 * ZFULL) * 65535).astype(np.uint16)
+    dst = out_dir / 'textures' / 'terrain' / 'HeightMaps' / name
+    write_dds_r16(dst, raw)
+
+    rise = (out - base)[raised]
+    log(f'[{world}] terrain LOD files: {len(btr)}, object LOD files: {len(bto)} '
+        f'(shapes used {used}, skipped {skipped})')
+    if refs is not None:
+        log(f'[{world}] buildings left out: {buildings} pieces (by {refs.path.name})')
+    if raised.any():
+        log(f'[{world}] mountains raise {raised.mean() * 100:.1f}% of the map: median {np.median(rise):.0f}, '
+            f'95th percentile {np.percentile(rise, 95):.0f}, max {rise.max():.0f} units')
+    above = int((out > zhi * 8).sum())
+    if above:
+        log(f'[{world}] {above} texels are above the file\'s height range ({zhi * 8}); CS clamps them there.')
+    log(f'[{world}] written {dst}  ({g.w}x{g.h}, {time.time() - t0:.0f} s)')
+
+    if preview:
+        lo, hi = np.percentile(out, 1), np.percentile(out, 99.9)
+        a8 = (np.clip((out - lo) / max(hi - lo, 1), 0, 1) * 255).astype(np.uint8)
+        pv = out_dir / f'{world}_preview.png'
+        write_png_gray(pv, a8)
+        log(f'[{world}] preview {pv}')
+    return True
+
+
+def main():
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    here = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve().parent
+    ap = argparse.ArgumentParser(
+        prog='MountainHeightmap',
+        description=f'Mountain Heightmap Generator {VERSION} for Community Shaders Terrain Shadows. '
+                    'Run it from Mod Organizer 2 so it sees your load order.')
+    ap.add_argument('--data', help='Skyrim Data folder (default: found through the registry)')
+    ap.add_argument('--output', help='output folder: point it at an empty MO2 mod folder '
+                                     '(default: "Output" next to this program)')
+    ap.add_argument('--world', action='append',
+                    help='worldspace editor ID, can be repeated (default: Tamriel)')
+    ap.add_argument('--all-objects', action='store_true',
+                    help='bake every object LOD shape, not only large references and mountain/rock/cliff meshes')
+    ap.add_argument('--dyndolod', help='DynDOLOD folder or its LODGen_SSE_Export_<World>.txt, used to leave '
+                                       'buildings (towers, walls, forts) out of the map (default: searched)')
+    ap.add_argument('--keep-buildings', action='store_true', help='bake buildings too')
+    ap.add_argument('--erode', type=int, default=ERODE,
+                    help=f'shrink baked objects by N texels of 128 units so sunlit walls do not shadow themselves '
+                         f'(default {ERODE})')
+    ap.add_argument('--preview', action='store_true', help='also write a grayscale PNG of the result')
+    ap.add_argument('--no-pause', action='store_true', help='do not wait for Enter at the end')
+    args = ap.parse_args()
+
+    data = find_data_dir(args.data)
+    out_dir = Path(args.output) if args.output else here / 'Output'
+    worlds = args.world or ['Tamriel']
+    lines = []
+
+    def log(s):
+        print(s, flush=True)
+        lines.append(s)
+
+    log(f'Mountain Heightmap Generator {VERSION}')
+    log(f'Data:   {data}')
+    log(f'Output: {out_dir}')
+    ok = False
+    for w in worlds:
+        try:
+            refs = None
+            if not args.keep_buildings:
+                exp = find_export(args.dyndolod, w, data)
+                if exp:
+                    refs = Refs(exp)
+                    log(f'[{w}] DynDOLOD export: {exp} ({len(refs.xy)} LOD objects)')
+                else:
+                    log(f'[{w}] DynDOLOD export LODGen_SSE_Export_{w}.txt not found: buildings stay in the map '
+                        f'(pass --dyndolod "<DynDOLOD folder>" to leave them out).')
+            ok = build_world(data, w, out_dir, args.all_objects, args.preview, log, args.erode, refs) or ok
+        except Exception as e:  # keep the window readable instead of a bare traceback
+            log(f'[{w}] ERROR: {type(e).__name__}: {e}')
+    if ok:
+        log('Done. Install the output as a mod with a HIGHER priority than Community Shaders '
+            '(below it in the MO2 left pane) and restart the game.')
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / 'MountainHeightmap.log').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        except OSError:
+            pass
+    if not args.no_pause and sys.stdin and sys.stdin.isatty():
+        try:
+            input('Press Enter to close...')
+        except EOFError:
+            pass
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == '__main__':
+    main()
