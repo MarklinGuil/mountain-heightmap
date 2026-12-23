@@ -35,7 +35,7 @@ from pathlib import Path
 
 import numpy as np
 
-VERSION = '1.0.0'
+VERSION = '1.0.1'
 ERODE = 0  # texels; see erode(). 2 fixed self-shadowed towers but cut distant mountain shadows (tested in game)
 CELL = 4096.0
 STEP = 128.0
@@ -242,13 +242,25 @@ def find_data_dir(arg):
     sys.exit('Skyrim Data folder not found. Pass it with --data "<Skyrim Special Edition>\\Data".')
 
 
+def scan(folder):
+    """(name, path, is_dir) of a folder's entries, or [] if it cannot be listed.
+
+    Only directory listing is used, never os.stat: Python 3.12+ on Windows 11 checks paths with
+    GetFileInformationByName, which the MO2 virtual file system (usvfs) does not hook, so folders
+    that exist only inside MO2 look missing to Path.is_dir(). DirEntry.is_dir() uses the attributes
+    from the listing itself."""
+    try:
+        with os.scandir(folder) as it:
+            return [(e.name, Path(folder) / e.name, e.is_dir()) for e in it]
+    except OSError:
+        return []
+
+
 def ci_dir(base, *parts):
     """Case-insensitive sub-folder lookup (works through the MO2 virtual file system)."""
     p = base
     for part in parts:
-        if not p.is_dir():
-            return None
-        hit = next((c for c in p.iterdir() if c.name.lower() == part.lower() and c.is_dir()), None)
+        hit = next((path for name, path, d in scan(p) if d and name.lower() == part.lower()), None)
         if hit is None:
             return None
         p = hit
@@ -260,11 +272,11 @@ def lod_files(folder, world, ext):
         return []
     pre = (world + '.4.').lower()
     out = []
-    for f in folder.iterdir():
-        n = f.name.lower()
-        if n.startswith(pre) and n.endswith(ext):
+    for name, f, d in scan(folder):
+        n = name.lower()
+        if not d and n.startswith(pre) and n.endswith(ext):
             try:
-                cx, cy = map(int, f.name.split('.')[2:4])
+                cx, cy = map(int, name.split('.')[2:4])
             except ValueError:
                 continue
             out.append((cx, cy, f))
@@ -274,22 +286,20 @@ def lod_files(folder, world, ext):
 def existing_heightmaps(data, world):
     """All <world>.Terrain.HeightMap.*.dds that Community Shaders would load (both folders it scans)."""
     found = []
-    terrain = ci_dir(data, 'textures', 'terrain')
-    if terrain is None:
-        return found
-    for sub in terrain.iterdir():
-        if not sub.is_dir():
-            continue
-        for f in sub.iterdir():
-            m = NAME_RE.match(f.name)
-            if m and m.group('w').lower() == world.lower():
+
+    def take(folder):
+        for name, f, d in scan(folder):
+            m = NAME_RE.match(name)
+            if not d and m and m.group('w').lower() == world.lower():
                 found.append(f)
+    terrain = ci_dir(data, 'textures', 'terrain')
+    if terrain is not None:
+        for _name, sub, d in scan(terrain):
+            if d:
+                take(sub)
     hm = ci_dir(data, 'textures', 'heightmaps')
     if hm is not None:
-        for f in hm.iterdir():
-            m = NAME_RE.match(f.name)
-            if m and m.group('w').lower() == world.lower():
-                found.append(f)
+        take(hm)
     return found
 
 
@@ -391,12 +401,13 @@ def build_world(data, world, out_dir, all_objects, preview, log, erode_px=ERODE,
     btr = lod_files(tdir, world, '.btr')
     bto = lod_files(ci_dir(tdir, 'objects') if tdir else None, world, '.bto')
     if not btr:
-        log(f'[{world}] No loose terrain LOD ({world}.4.*.btr) found. Generate terrain LOD with xLODGen '
+        log(f'[{world}] No loose terrain LOD ({world}.4.*.btr) found in {data}. Generate terrain LOD with xLODGen, '
+            f'check that its output mod is enabled in the current MO2 profile and that this program runs from MO2 '
             f'(or use the prebuilt Vanilla file). Skipped.')
         return False
     if not bto:
-        log(f'[{world}] WARNING: no loose object LOD ({world}.4.*.bto). Generate object LOD with DynDOLOD; '
-            f'without it there are no mountains to bake.')
+        log(f'[{world}] WARNING: no loose object LOD ({world}.4.*.bto). Generate object LOD with DynDOLOD and '
+            f'check that its output mod is enabled in the current MO2 profile; without it there are no mountains to bake.')
 
     maps = existing_heightmaps(data, world)
     target = None

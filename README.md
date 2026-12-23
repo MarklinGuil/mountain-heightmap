@@ -12,7 +12,7 @@ This tool builds a Tamriel heightmap with the mountains baked in, from your own 
 
 The output is written as uncompressed R16_UNORM under the exact file name of the heightmap Community Shaders ships, so it replaces it when the output mod has a higher priority.
 
-Only loose files are read, no BSA archives. Run it through Mod Organizer 2 so it sees your load order. Rerun it after every new xLODGen or DynDOLOD generation.
+Only loose files are read, no BSA archives. Run it through Mod Organizer 2 so it sees your load order (since 1.0.1 folders are found by directory listing only: with Python 3.12+ on Windows 11, `os.stat` uses `GetFileInformationByName`, which MO2's virtual file system does not hook). Rerun it after every new xLODGen or DynDOLOD generation.
 
 ## Use
 
@@ -46,7 +46,7 @@ venv\Scripts\python -m pip install numpy pyinstaller
 venv\Scripts\python -m PyInstaller --noconfirm --clean --onedir --console --name MountainHeightmap mountain_heightmap.py
 ```
 
-The program is in `dist\MountainHeightmap\` (`MountainHeightmap.exe` plus its `_internal` folder). Release 1.0.0 was built with Python 3.15, NumPy 2.5.5 and PyInstaller 6.22.3.
+The program is in `dist\MountainHeightmap\` (`MountainHeightmap.exe` plus its `_internal` folder). Release 1.0.1 was built with Python 3.15, NumPy 2.5.5 and PyInstaller 6.22.3.
 
 ## How Community Shaders reads the heightmap
 
