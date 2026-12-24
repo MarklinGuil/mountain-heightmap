@@ -7,13 +7,13 @@ Terrain Shadows works at any distance, but it reads a heightmap of the bare land
 mountains are objects placed on top of the landscape, so they are not in it.
 
 This tool builds a heightmap with the mountains baked in:
-  * landscape   - from your terrain LOD   (meshes\\terrain\\<world>\\<world>.4.X.Y.btr, e.g. xLODGen)
-  * mountains   - from your object LOD    (meshes\\terrain\\<world>\\objects\\<world>.4.X.Y.bto, e.g. DynDOLOD)
+  * landscape   - from your terrain LOD   (meshes\\terrain\\<world>\\<world>.4.X.Y.btr, xLODGen or EasyLod)
+  * mountains   - from your object LOD    (meshes\\terrain\\<world>\\objects\\<world>.4.X.Y.bto, DynDOLOD or EasyLod)
 and writes it under the same file name as the heightmap Community Shaders ships, so it replaces
 it when your output mod has the higher priority.
 
 Only LOAD-ORDER LOOSE FILES are read (BSA archives are not). Run it through Mod Organizer 2 so it
-sees your whole load order. Rerun it whenever you regenerate xLODGen or DynDOLOD.
+sees your whole load order. Rerun it whenever you regenerate xLODGen, DynDOLOD or EasyLod.
 
 How Community Shaders reads the heightmap (src/Features/TerrainShadows.cpp, ShadowUpdate.cs.hlsl):
   name  <World>.Terrain.HeightMap.<x0>.<y0>.<x1>.<y1>.<zmin/8>.<zmax/8>.dds, cells of 4096 units,
@@ -35,7 +35,7 @@ from pathlib import Path
 
 import numpy as np
 
-VERSION = '1.0.1'
+VERSION = '1.1.0'
 ERODE = 0  # texels; see erode(). 2 fixed self-shadowed towers but cut distant mountain shadows (tested in game)
 CELL = 4096.0
 STEP = 128.0
@@ -303,7 +303,7 @@ def existing_heightmaps(data, world):
     return found
 
 
-# ---------------------------------------------------------------- buildings (DynDOLOD export)
+# ---------------------------------------------------------------- buildings (DynDOLOD export or EasyLod ring list)
 NATURAL_DIRS = {'rocks', 'mountains', 'ice', 'snowdrifts', 'dirtcliffs', 'tundra', 'volcanic', 'landscape',
                 'cliffs', 'glaciers', 'trees', 'plants', 'roads', 'lodgen'}
 NATURAL_WORDS = ('rock', 'mountain', 'cliff', 'glacier', 'iceberg', 'icefloe', 'boulder', 'volcanic')
@@ -333,9 +333,103 @@ class Refs:
         self.natural = np.array(nat, dtype=bool)
         self.path = path
 
+    @classmethod
+    def from_ring(cls, path, data):
+        """The same from EasyLod's (lodlite) list of large references, lodlite\\<World>.ring. It names the base
+        object of each reference, not its mesh, so the meshes are read from the plugins."""
+        rows, need = [], {}
+        with open(path, encoding='utf-8', errors='replace') as f:
+            head = f.readline().split()
+            if head != ['lodlite', 'ring', '1']:
+                raise ValueError(f'unknown format of {path}: {" ".join(head)[:40]!r}')
+            for line in f:
+                p = line.rstrip('\n').split('\t')
+                if len(p) < 7:
+                    continue
+                try:
+                    plugin, fid = p[2].lower(), int(p[3], 16)
+                    x, y = map(float, p[6].split()[:2])
+                except ValueError:
+                    continue
+                rows.append((x, y, plugin, fid))
+                need.setdefault(plugin, set()).add(fid)
+        files = {name.lower(): f for name, f, d in scan(data) if not d}
+        mesh = {}
+        for plugin, ids in need.items():
+            if plugin in files:
+                for fid, m in read_models(files[plugin], ids).items():
+                    mesh[plugin, fid] = m
+        # effects (blowing snow, waterfalls) and markers are on the list too, often right on a mountain: they
+        # are neither mountain nor building, and must not make a piece of the mountain look man-made
+        rows = [(x, y, mesh[pl, fid]) for x, y, pl, fid in rows if (pl, fid) in mesh
+                and not {'effects', 'markers'} & set(mesh[pl, fid].lower().replace('/', '\\').split('\\')[:-1])]
+        self = cls.__new__(cls)
+        self.xy = np.array([r[:2] for r in rows], dtype=float).reshape(-1, 2)
+        self.natural = np.array([is_natural(r[2]) for r in rows], dtype=bool)
+        self.path = path
+        self.unresolved = sum(map(len, need.values())) - len(mesh)
+        return self
+
     def near(self, x0, y0, x1, y1):
         m = (self.xy[:, 0] >= x0) & (self.xy[:, 0] <= x1) & (self.xy[:, 1] >= y0) & (self.xy[:, 1] <= y1)
         return self.xy[m], self.natural[m]
+
+
+def read_models(path, ids):
+    """{local form ID: MODL mesh path} for the wanted records that a plugin (.esm/.esp/.esl) itself defines."""
+    found = {}
+    skip = {b'CELL', b'WRLD', b'DIAL', b'QUST', b'NAVI', b'INFO'}  # large groups without base objects
+    with open(path, 'rb') as f:
+        head = f.read(24)
+        if head[:4] != b'TES4':
+            return found
+        own = sum(t == b'MAST' for t, _ in subrecords(f.read(struct.unpack_from('<I', head, 4)[0])))
+        while len(found) < len(ids):
+            head = f.read(24)
+            if len(head) < 24 or head[:4] != b'GRUP':
+                break
+            size = struct.unpack_from('<I', head, 4)[0] - 24
+            if head[8:12] in skip:
+                f.seek(size, 1)
+                continue
+            g = f.read(size)
+            i = 0
+            while i + 24 <= len(g):
+                n, flags, form = struct.unpack_from('<III', g, i + 4)
+                if g[i:i + 4] == b'GRUP':
+                    i += 24  # nested group: go through its records
+                    continue
+                if form >> 24 >= own and form & 0xFFFFFF in ids:
+                    rec = g[i + 24:i + 24 + n]
+                    if flags & 0x40000:
+                        rec = zlib.decompress(rec[4:])
+                    m = next((v for t, v in subrecords(rec) if t == b'MODL'), None)
+                    if m:
+                        found[form & 0xFFFFFF] = m.split(b'\0')[0].decode('latin1')
+                i += 24 + n
+    return found
+
+
+def subrecords(rec):
+    """(type, value) of each field of a plugin record."""
+    i, big = 0, None
+    while i + 6 <= len(rec):
+        t, n = rec[i:i + 4], struct.unpack_from('<H', rec, i + 4)[0]
+        i += 6
+        if t == b'XXXX':  # real size of the next field
+            big = struct.unpack_from('<I', rec, i)[0]
+        elif big is not None:
+            n, big = big, None
+        if t != b'XXXX':
+            yield t, rec[i:i + n]
+        i += n
+
+
+def find_ring(world, data):
+    """EasyLod's list of large references for this world, if its output is in the load order."""
+    folder = ci_dir(data, 'lodlite')
+    name = f'{world}.ring'.lower()
+    return next((f for n, f, d in scan(folder) if not d and n.lower() == name), None) if folder else None
 
 
 def find_export(arg, world, data):
@@ -401,12 +495,12 @@ def build_world(data, world, out_dir, all_objects, preview, log, erode_px=ERODE,
     btr = lod_files(tdir, world, '.btr')
     bto = lod_files(ci_dir(tdir, 'objects') if tdir else None, world, '.bto')
     if not btr:
-        log(f'[{world}] No loose terrain LOD ({world}.4.*.btr) found in {data}. Generate terrain LOD with xLODGen, '
+        log(f'[{world}] No loose terrain LOD ({world}.4.*.btr) found in {data}. Generate terrain LOD with xLODGen or EasyLod, '
             f'check that its output mod is enabled in the current MO2 profile and that this program runs from MO2 '
             f'(or use the prebuilt Vanilla file). Skipped.')
         return False
     if not bto:
-        log(f'[{world}] WARNING: no loose object LOD ({world}.4.*.bto). Generate object LOD with DynDOLOD and '
+        log(f'[{world}] WARNING: no loose object LOD ({world}.4.*.bto). Generate object LOD with DynDOLOD or EasyLod and '
             f'check that its output mod is enabled in the current MO2 profile; without it there are no mountains to bake.')
 
     maps = existing_heightmaps(data, world)
@@ -512,7 +606,8 @@ def main():
     ap.add_argument('--all-objects', action='store_true',
                     help='bake every object LOD shape, not only large references and mountain/rock/cliff meshes')
     ap.add_argument('--dyndolod', help='DynDOLOD folder or its LODGen_SSE_Export_<World>.txt, used to leave '
-                                       'buildings (towers, walls, forts) out of the map (default: searched)')
+                                       'buildings (towers, walls, forts) out of the map (default: EasyLod\'s own list '
+                                       'if its output is enabled, otherwise searched)')
     ap.add_argument('--keep-buildings', action='store_true', help='bake buildings too')
     ap.add_argument('--erode', type=int, default=ERODE,
                     help=f'shrink baked objects by N texels of 128 units so sunlit walls do not shadow themselves '
@@ -538,12 +633,27 @@ def main():
         try:
             refs = None
             if not args.keep_buildings:
-                exp = find_export(args.dyndolod, w, data)
-                if exp:
+                # EasyLod's list wins over an export that was only found by searching: that one can be left
+                # over from an older DynDOLOD run
+                ring = None if args.dyndolod else find_ring(w, data)
+                exp = None if ring else find_export(args.dyndolod, w, data)
+                if ring:
+                    try:
+                        refs = Refs.from_ring(ring, data)
+                    except (ValueError, OSError, struct.error, zlib.error) as e:
+                        log(f'[{w}] WARNING: the EasyLod list cannot be read ({e}): buildings stay in the map.')
+                    else:
+                        log(f'[{w}] EasyLod list: {ring} ({len(refs.xy)} LOD objects, '
+                            f'{int((~refs.natural).sum())} of them buildings)')
+                        if refs.unresolved:
+                            log(f'[{w}] WARNING: no mesh found for {refs.unresolved} base objects of the EasyLod list.')
+                        if not len(refs.xy):
+                            refs = None
+                elif exp:
                     refs = Refs(exp)
                     log(f'[{w}] DynDOLOD export: {exp} ({len(refs.xy)} LOD objects)')
                 else:
-                    log(f'[{w}] DynDOLOD export LODGen_SSE_Export_{w}.txt not found: buildings stay in the map '
+                    log(f'[{w}] DynDOLOD export LODGen_SSE_Export_{w}.txt and EasyLod list {w}.ring not found: buildings stay in the map '
                         f'(pass --dyndolod "<DynDOLOD folder>" to leave them out).')
             ok = build_world(data, w, out_dir, args.all_objects, args.preview, log, args.erode, refs) or ok
         except Exception as e:  # keep the window readable instead of a bare traceback

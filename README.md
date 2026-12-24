@@ -6,13 +6,13 @@ Skyrim draws sun shadows only for objects in the loaded cell grid, and its mount
 
 This tool builds a Tamriel heightmap with the mountains baked in, from your own load order:
 
-- landscape: terrain LOD from xLODGen (`meshes\terrain\tamriel\tamriel.4.*.btr`, water planes skipped)
-- mountains, cliffs, large rocks, glaciers: object LOD from DynDOLOD (`meshes\terrain\tamriel\objects\tamriel.4.*.bto`)
-- buildings (towers, walls, forts, cities) are left out, recognized from DynDOLOD's export list (`DynDOLOD\Edit Scripts\Export\LODGen_SSE_Export_Tamriel.txt`), so their sunlit walls do not shadow themselves
+- landscape: terrain LOD from xLODGen or [EasyLod](https://www.nexusmods.com/skyrimspecialedition/mods/203500) (`meshes\terrain\tamriel\tamriel.4.*.btr`, water planes skipped)
+- mountains, cliffs, large rocks, glaciers: object LOD from DynDOLOD or EasyLod (`meshes\terrain\tamriel\objects\tamriel.4.*.bto`)
+- buildings (towers, walls, forts, cities) are left out, recognized from DynDOLOD's export list (`DynDOLOD\Edit Scripts\Export\LODGen_SSE_Export_Tamriel.txt`) or EasyLod's list of large references (`lodlite\Tamriel.ring`, with the meshes looked up in your plugins), so their sunlit walls do not shadow themselves
 
 The output is written as uncompressed R16_UNORM under the exact file name of the heightmap Community Shaders ships, so it replaces it when the output mod has a higher priority.
 
-Only loose files are read, no BSA archives. Run it through Mod Organizer 2 so it sees your load order (since 1.0.1 folders are found by directory listing only: with Python 3.12+ on Windows 11, `os.stat` uses `GetFileInformationByName`, which MO2's virtual file system does not hook). Rerun it after every new xLODGen or DynDOLOD generation.
+Only loose files are read, no BSA archives. Run it through Mod Organizer 2 so it sees your load order (since 1.0.1 folders are found by directory listing only: with Python 3.12+ on Windows 11, `os.stat` uses `GetFileInformationByName`, which MO2's virtual file system does not hook). Rerun it after every new xLODGen, DynDOLOD or EasyLod generation. EasyLod updates its LOD by itself when you start the game, but it does not update this heightmap: rerun the generator after you add or remove mods that change mountains or landscape.
 
 ## Use
 
@@ -22,13 +22,15 @@ Needs Python 3.9+ and NumPy (`pip install -r requirements.txt`), or the prebuilt
 python mountain_heightmap.py --output "<MO2>\mods\Mountain Heightmap - Output" --dyndolod "<DynDOLOD folder>"
 ```
 
+With EasyLod leave `--dyndolod` out: its list is found by itself when its output mod is enabled. If you pass `--dyndolod`, the DynDOLOD export is used instead.
+
 In MO2, add it as an executable (Binary: `python.exe` or `MountainHeightmap.exe`, Arguments: the script path if needed, then the options above), run it from MO2, then enable the output mod below Community Shaders in the left pane.
 
 | Option | Meaning |
 |---|---|
 | `--data DIR` | Skyrim Data folder (default: from the registry) |
 | `--output DIR` | where `textures\terrain\HeightMaps\...` is written (default: `Output` next to the program) |
-| `--dyndolod PATH` | DynDOLOD folder or its `LODGen_SSE_Export_<World>.txt`, to leave buildings out (default: searched next to the program) |
+| `--dyndolod PATH` | DynDOLOD folder or its `LODGen_SSE_Export_<World>.txt`, to leave buildings out (default: EasyLod's own list if its output is enabled, otherwise searched next to the program) |
 | `--keep-buildings` | bake buildings too |
 | `--world NAME` | worldspace editor ID, repeatable (default: `Tamriel`) |
 | `--all-objects` | bake every object LOD shape |
