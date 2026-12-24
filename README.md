@@ -14,7 +14,18 @@ The output is written as uncompressed R16_UNORM under the exact file name of the
 
 Only loose files are read, no BSA archives. Run it through Mod Organizer 2 so it sees your load order (since 1.0.1 folders are found by directory listing only: with Python 3.12+ on Windows 11, `os.stat` uses `GetFileInformationByName`, which MO2's virtual file system does not hook). Rerun it after every new xLODGen, DynDOLOD or EasyLod generation. EasyLod updates its LOD by itself when you start the game, but it does not update this heightmap: rerun the generator after you add or remove mods that change mountains or landscape.
 
-## Use
+## Mod Organizer 2 plugin
+
+The easiest way: no Python, no exe, nothing to set up. Needs MO2 2.5.2 (its built-in Python 3.12).
+
+1. Close MO2 and unpack `MountainHeightmap-MO2-<version>.zip` into the `plugins` folder of MO2, so that you get `plugins\MountainHeightmap\__init__.py`.
+2. Start MO2 and run Tools > Mountain Heightmap.
+
+It creates and enables the mod `Mountain Heightmap - Output`. EasyLod is found by itself; with DynDOLOD the plugin asks for the DynDOLOD folder once. Settings (worldspace, output mod, DynDOLOD folder, preview): MO2 Settings > Plugins > Mountain Heightmap Generator.
+
+If you unpacked a downloaded zip with Windows Explorer and MO2 does not load the plugin, open the Properties of the zip, tick Unblock and unpack it again.
+
+## Use as a program
 
 Needs Python 3.9+ and NumPy (`pip install -r requirements.txt`), or the prebuilt `MountainHeightmap.exe` from the Nexus page.
 
@@ -37,6 +48,10 @@ In MO2, add it as an executable (Binary: `python.exe` or `MountainHeightmap.exe`
 | `--erode N` | shrink baked objects by N texels (default 0; shortens mountain shadows) |
 | `--preview` | also write a grayscale PNG |
 | `--no-pause` | do not wait for Enter at the end |
+
+## Build the MO2 plugin
+
+`python build_plugin.py` writes `dist\MountainHeightmap-MO2-<version>.zip`: `mo2_plugin\__init__.py`, `mountain_heightmap.py` and the official NumPy wheel for Python 3.12 from PyPI (without its tests).
 
 ## Build the exe
 

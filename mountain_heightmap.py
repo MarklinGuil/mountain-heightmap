@@ -489,7 +489,34 @@ def drop_buildings(verts, tris, refs):
 
 
 # ---------------------------------------------------------------- build
-def build_world(data, world, out_dir, all_objects, preview, log, erode_px=ERODE, refs=None):
+def find_refs(data, world, dyndolod, log):
+    """Refs that tell buildings from mountains, or None if neither EasyLod nor DynDOLOD left a list."""
+    # EasyLod's list wins over an export that was only found by searching: that one can be left
+    # over from an older DynDOLOD run
+    ring = None if dyndolod else find_ring(world, data)
+    if ring:
+        try:
+            refs = Refs.from_ring(ring, data)
+        except (ValueError, OSError, struct.error, zlib.error) as e:
+            log(f'[{world}] WARNING: the EasyLod list cannot be read ({e}): buildings stay in the map.')
+            return None
+        log(f'[{world}] EasyLod list: {ring} ({len(refs.xy)} LOD objects, '
+            f'{int((~refs.natural).sum())} of them buildings)')
+        if refs.unresolved:
+            log(f'[{world}] WARNING: no mesh found for {refs.unresolved} base objects of the EasyLod list.')
+        return refs if len(refs.xy) else None
+    exp = find_export(dyndolod, world, data)
+    if exp:
+        refs = Refs(exp)
+        log(f'[{world}] DynDOLOD export: {exp} ({len(refs.xy)} LOD objects)')
+        return refs
+    log(f'[{world}] DynDOLOD export LODGen_SSE_Export_{world}.txt and EasyLod list {world}.ring not found: '
+        f'buildings stay in the map (pass --dyndolod "<DynDOLOD folder>" to leave them out).')
+    return None
+
+
+def build_world(data, world, out_dir, all_objects, preview, log, erode_px=ERODE, refs=None, progress=None):
+    """progress(done, total), if given, is called after each LOD file; an exception from it stops the build."""
     t0 = time.time()
     tdir = ci_dir(data, 'meshes', 'terrain', world)
     btr = lod_files(tdir, world, '.btr')
@@ -528,6 +555,7 @@ def build_world(data, world, out_dir, all_objects, preview, log, erode_px=ERODE,
 
     g = Grid(x0, y0, x1, y1)
     land = np.full((g.h, g.w), -np.inf)
+    done = 0
     for cx, cy, f in btr:
         for s in read_nif_shapes(f):
             if s['name'].lower() != 'land':
@@ -535,6 +563,9 @@ def build_world(data, world, out_dir, all_objects, preview, log, erode_px=ERODE,
             v = s['verts'].copy()
             v[:, 0] += cx * CELL; v[:, 1] += cy * CELL  # .btr vertices are relative to the block corner
             g.raster_max(v, s['tris'], land)
+        done += 1
+        if progress:
+            progress(done, len(btr) + len(bto))
     valid = np.isfinite(land)
     if not valid.any():
         log(f'[{world}] Terrain LOD does not cover the heightmap bounds. Skipped.')
@@ -554,6 +585,9 @@ def build_world(data, world, out_dir, all_objects, preview, log, erode_px=ERODE,
                 g.raster_max(s['verts'], tris, obj); used += 1
             else:
                 skipped += 1
+        done += 1
+        if progress:
+            progress(done, len(btr) + len(bto))
 
     obj = erode(obj, erode_px)
     floor = float(land[valid].min())
@@ -631,30 +665,7 @@ def main():
     ok = False
     for w in worlds:
         try:
-            refs = None
-            if not args.keep_buildings:
-                # EasyLod's list wins over an export that was only found by searching: that one can be left
-                # over from an older DynDOLOD run
-                ring = None if args.dyndolod else find_ring(w, data)
-                exp = None if ring else find_export(args.dyndolod, w, data)
-                if ring:
-                    try:
-                        refs = Refs.from_ring(ring, data)
-                    except (ValueError, OSError, struct.error, zlib.error) as e:
-                        log(f'[{w}] WARNING: the EasyLod list cannot be read ({e}): buildings stay in the map.')
-                    else:
-                        log(f'[{w}] EasyLod list: {ring} ({len(refs.xy)} LOD objects, '
-                            f'{int((~refs.natural).sum())} of them buildings)')
-                        if refs.unresolved:
-                            log(f'[{w}] WARNING: no mesh found for {refs.unresolved} base objects of the EasyLod list.')
-                        if not len(refs.xy):
-                            refs = None
-                elif exp:
-                    refs = Refs(exp)
-                    log(f'[{w}] DynDOLOD export: {exp} ({len(refs.xy)} LOD objects)')
-                else:
-                    log(f'[{w}] DynDOLOD export LODGen_SSE_Export_{w}.txt and EasyLod list {w}.ring not found: buildings stay in the map '
-                        f'(pass --dyndolod "<DynDOLOD folder>" to leave them out).')
+            refs = None if args.keep_buildings else find_refs(data, w, args.dyndolod, log)
             ok = build_world(data, w, out_dir, args.all_objects, args.preview, log, args.erode, refs) or ok
         except Exception as e:  # keep the window readable instead of a bare traceback
             log(f'[{w}] ERROR: {type(e).__name__}: {e}')
