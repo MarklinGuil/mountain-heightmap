@@ -35,7 +35,7 @@ from pathlib import Path
 
 import numpy as np
 
-VERSION = '1.1.0'
+VERSION = '1.2.0'
 ERODE = 0  # texels; see erode(). 2 fixed self-shadowed towers but cut distant mountain shadows (tested in game)
 CELL = 4096.0
 STEP = 128.0
@@ -218,6 +218,15 @@ def write_png_gray(path, a8):
 
 
 # ---------------------------------------------------------------- data lookup
+export_modes = ('SSE',)  # game modes in the names of DynDOLOD's export files, preferred one first
+
+
+def set_vr(vr):
+    """DynDOLOD names its files after its game mode: SSE, or TES5VR for Skyrim VR."""
+    global export_modes
+    export_modes = ('TES5VR', 'SSE') if vr else ('SSE',)
+
+
 def find_data_dir(arg):
     if arg:
         p = Path(arg)
@@ -226,7 +235,9 @@ def find_data_dir(arg):
         try:
             import winreg
             for root, key in ((winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\WOW6432Node\Bethesda Softworks\Skyrim Special Edition'),
-                              (winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\Bethesda Softworks\Skyrim Special Edition')):
+                              (winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\Bethesda Softworks\Skyrim Special Edition'),
+                              (winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\WOW6432Node\Bethesda Softworks\Skyrim VR'),
+                              (winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\Bethesda Softworks\Skyrim VR')):
                 try:
                     with winreg.OpenKey(root, key) as k:
                         p = Path(winreg.QueryValueEx(k, 'installed path')[0]) / 'Data'
@@ -316,7 +327,7 @@ def is_natural(mesh):
 
 
 class Refs:
-    """Positions of all LOD objects from DynDOLOD's LODGen_SSE_Export_<World>.txt, natural or man-made."""
+    """Positions of all LOD objects from DynDOLOD's LODGen_<mode>_Export_<World>.txt, natural or man-made."""
     def __init__(self, path):
         xs, ys, nat = [], [], []
         for line in open(path, encoding='latin1'):
@@ -434,15 +445,18 @@ def find_ring(world, data):
 
 def find_export(arg, world, data):
     """DynDOLOD export file: a file, a DynDOLOD folder, or searched next to the game / this program."""
-    name = f'LODGen_SSE_Export_{world}.txt'
+    names = [f'LODGen_{mode}_Export_{world}.txt' for mode in export_modes]
     cands = []
     if arg:
         p = Path(arg)
-        cands += [p, p / name, p / 'Export' / name, p / 'Edit Scripts' / 'Export' / name]
+        cands.append(p)
+        for name in names:
+            cands += [p / name, p / 'Export' / name, p / 'Edit Scripts' / 'Export' / name]
     else:
-        here = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve().parent
-        for base in {here.parent, here.parent.parent, data.parent.parent, Path('C:/Modding')}:
-            if base.is_dir():
+        here = Path(__file__).resolve().parent
+        bases = [b for b in {here.parent, here.parent.parent, data.parent.parent, Path('C:/Modding')} if b.is_dir()]
+        for name in names:
+            for base in bases:
                 cands += list(base.glob('*/Edit Scripts/Export/' + name))
     for c in cands:
         if c.is_file():
@@ -510,7 +524,7 @@ def find_refs(data, world, dyndolod, log):
         refs = Refs(exp)
         log(f'[{world}] DynDOLOD export: {exp} ({len(refs.xy)} LOD objects)')
         return refs
-    log(f'[{world}] DynDOLOD export LODGen_SSE_Export_{world}.txt and EasyLod list {world}.ring not found: '
+    log(f'[{world}] DynDOLOD export LODGen_{export_modes[0]}_Export_{world}.txt and EasyLod list {world}.ring not found: '
         f'buildings stay in the map (pass --dyndolod "<DynDOLOD folder>" to leave them out).')
     return None
 
@@ -572,12 +586,14 @@ def build_world(data, world, out_dir, all_objects, preview, log, erode_px=ERODE,
         return False
 
     obj = np.full((g.h, g.w), -np.inf)
-    used = skipped = buildings = 0
+    used = skipped = buildings = large = 0
     for _cx, _cy, f in bto:
         for s in read_nif_shapes(f):
             tex = s['tex'].lower()
             landscape_tex = any(wd in tex for wd in OBJ_WORDS)
-            if all_objects or 'largeref' in s['name'].lower() or landscape_tex:
+            large_ref = 'largeref' in s['name'].lower()
+            large += large_ref
+            if all_objects or large_ref or landscape_tex:
                 tris = s['tris']
                 if refs is not None and not landscape_tex and not all_objects:
                     tris, nb = drop_buildings(s['verts'], tris, refs)
@@ -588,6 +604,10 @@ def build_world(data, world, out_dir, all_objects, preview, log, erode_px=ERODE,
         done += 1
         if progress:
             progress(done, len(btr) + len(bto))
+
+    if bto and not large and not all_objects:
+        log(f'[{world}] WARNING: the object LOD marks no large references, so only objects with mountain, rock or cliff '
+            f'textures are baked: some mountains or glaciers may be missing.')
 
     obj = erode(obj, erode_px)
     floor = float(land[valid].min())
@@ -627,7 +647,7 @@ def build_world(data, world, out_dir, all_objects, preview, log, erode_px=ERODE,
 def main():
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(encoding='utf-8', errors='replace')
-    here = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve().parent
+    here = Path(__file__).resolve().parent
     ap = argparse.ArgumentParser(
         prog='MountainHeightmap',
         description=f'Mountain Heightmap Generator {VERSION} for Community Shaders Terrain Shadows. '
@@ -639,7 +659,7 @@ def main():
                     help='worldspace editor ID, can be repeated (default: Tamriel)')
     ap.add_argument('--all-objects', action='store_true',
                     help='bake every object LOD shape, not only large references and mountain/rock/cliff meshes')
-    ap.add_argument('--dyndolod', help='DynDOLOD folder or its LODGen_SSE_Export_<World>.txt, used to leave '
+    ap.add_argument('--dyndolod', help='DynDOLOD folder or its LODGen_SSE_Export_<World>.txt (Skyrim VR: LODGen_TES5VR_...), used to leave '
                                        'buildings (towers, walls, forts) out of the map (default: EasyLod\'s own list '
                                        'if its output is enabled, otherwise searched)')
     ap.add_argument('--keep-buildings', action='store_true', help='bake buildings too')
@@ -651,6 +671,7 @@ def main():
     args = ap.parse_args()
 
     data = find_data_dir(args.data)
+    set_vr(any(name.lower() == 'skyrimvr.exe' for name, _f, _d in scan(data.parent)))
     out_dir = Path(args.output) if args.output else here / 'Output'
     worlds = args.world or ['Tamriel']
     lines = []

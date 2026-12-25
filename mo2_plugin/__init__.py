@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import QFileDialog, QMessageBox, QProgressDialog
 
 NAME = 'Mountain Heightmap Generator'
 LIB = Path(__file__).parent / 'lib'  # bundled NumPy
+VR = 'Skyrim VR'  # MO2's name of the game
 PYTHON = (3, 12)  # the one the bundled NumPy is built for
 
 
@@ -123,10 +124,10 @@ class MountainHeightmapTool(mobase.IPluginTool):
         return 'Bakes the mountains of your LOD into the Community Shaders Terrain Shadows heightmap.'
 
     def version(self):
-        return mobase.VersionInfo('1.1.0')
+        return mobase.VersionInfo('1.2.0')
 
     def requirements(self):
-        return [mobase.PluginRequirementFactory.gameDependency('Skyrim Special Edition')]
+        return [mobase.PluginRequirementFactory.gameDependency(['Skyrim Special Edition', VR])]
 
     def settings(self):
         return [
@@ -183,7 +184,7 @@ class MountainHeightmapTool(mobase.IPluginTool):
         if not path:
             return None
         if not core.find_export(path, world, Path(path)):
-            QMessageBox.warning(self._parent, NAME, f'LODGen_SSE_Export_{world}.txt was not found in\n{path}\n\n'
+            QMessageBox.warning(self._parent, NAME, f'LODGen_{core.export_modes[0]}_Export_{world}.txt was not found in\n{path}\n\n'
                                                     'Generate object LOD with DynDOLOD first.')
             return None
         self._organizer.setPluginSetting(NAME, 'dyndolod', path)
@@ -202,6 +203,7 @@ class MountainHeightmapTool(mobase.IPluginTool):
         root = Path(self._organizer.managedGame().dataDirectory().absolutePath())
         files = LoadOrder(self._organizer, root, world, output_mod)
         core.scan = files.scan
+        core.set_vr(self._organizer.managedGame().gameName() == VR)
 
         dyndolod = None
         if core.find_ring(world, root) is None:

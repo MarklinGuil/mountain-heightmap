@@ -16,7 +16,7 @@ Only loose files are read, no BSA archives. Run it through Mod Organizer 2 so it
 
 ## Mod Organizer 2 plugin
 
-The easiest way: no Python, no exe, nothing to set up. Needs MO2 2.5.2 (its built-in Python 3.12).
+The easiest way: no Python, nothing to set up. Needs MO2 2.5.2 (its built-in Python 3.12).
 
 1. Close MO2 and unpack `MountainHeightmap-MO2-<version>.zip` into the `plugins` folder of MO2, so that you get `plugins\MountainHeightmap\__init__.py`.
 2. Start MO2 and run Tools > Mountain Heightmap.
@@ -25,9 +25,17 @@ It creates and enables the mod `Mountain Heightmap - Output`. EasyLod is found b
 
 If you unpacked a downloaded zip with Windows Explorer and MO2 does not load the plugin, open the Properties of the zip, tick Unblock and unpack it again.
 
-## Use as a program
+## Skyrim VR
 
-Needs Python 3.9+ and NumPy (`pip install -r requirements.txt`), or the prebuilt `MountainHeightmap.exe` from the Nexus page. The prebuilt exe is still version 1.0.1 and works with xLODGen + DynDOLOD only: for EasyLod use the MO2 plugin or the Python script.
+Experimental since 1.2.0: it has not been tested in VR yet, reports are welcome. The heightmap itself is the same for SE, AE and VR.
+
+- You need a shader mod with Terrain Shadows that runs in VR. Community Shaders removed VR support in June 2026; its fork [Open Shaders](https://www.nexusmods.com/skyrimspecialedition/mods/180419) supports VR and reads the same file.
+- Generate the LOD with xLODGen + DynDOLOD in `-tes5vr` mode: EasyLod does not support VR. The DynDOLOD list is then `LODGen_TES5VR_Export_Tamriel.txt`.
+- The script finds Skyrim VR through the registry only if Skyrim Special Edition is not installed; otherwise pass `--data "<SkyrimVR>\Data"`. The MO2 plugin always uses the game that MO2 manages.
+
+## Use as a Python script
+
+Needs Python 3.9+ and NumPy (`pip install -r requirements.txt`).
 
 ```
 python mountain_heightmap.py --output "<MO2>\mods\Mountain Heightmap - Output" --dyndolod "<DynDOLOD folder>"
@@ -35,13 +43,13 @@ python mountain_heightmap.py --output "<MO2>\mods\Mountain Heightmap - Output" -
 
 With EasyLod leave `--dyndolod` out: its list is found by itself when its output mod is enabled. If you pass `--dyndolod`, the DynDOLOD export is used instead.
 
-In MO2, add it as an executable (Binary: `python.exe` or `MountainHeightmap.exe`, Arguments: the script path if needed, then the options above), run it from MO2, then enable the output mod below Community Shaders in the left pane.
+In MO2, add it as an executable (Binary: `python.exe`, Arguments: the script path, then the options above), run it from MO2, then enable the output mod below Community Shaders in the left pane.
 
 | Option | Meaning |
 |---|---|
 | `--data DIR` | Skyrim Data folder (default: from the registry) |
-| `--output DIR` | where `textures\terrain\HeightMaps\...` is written (default: `Output` next to the program) |
-| `--dyndolod PATH` | DynDOLOD folder or its `LODGen_SSE_Export_<World>.txt`, to leave buildings out (default: EasyLod's own list if its output is enabled, otherwise searched next to the program) |
+| `--output DIR` | where `textures\terrain\HeightMaps\...` is written (default: `Output` next to the script) |
+| `--dyndolod PATH` | DynDOLOD folder or its `LODGen_SSE_Export_<World>.txt`, to leave buildings out (default: EasyLod's own list if its output is enabled, otherwise searched next to the script) |
 | `--keep-buildings` | bake buildings too |
 | `--world NAME` | worldspace editor ID, repeatable (default: `Tamriel`) |
 | `--all-objects` | bake every object LOD shape |
@@ -52,18 +60,6 @@ In MO2, add it as an executable (Binary: `python.exe` or `MountainHeightmap.exe`
 ## Build the MO2 plugin
 
 `python build_plugin.py` writes `dist\MountainHeightmap-MO2-<version>.zip`: `mo2_plugin\__init__.py`, `mountain_heightmap.py` and the official NumPy wheel for Python 3.12 from PyPI (without its tests).
-
-## Build the exe
-
-The Nexus release is a PyInstaller one-folder build of this script:
-
-```
-python -m venv venv
-venv\Scripts\python -m pip install numpy pyinstaller
-venv\Scripts\python -m PyInstaller --noconfirm --clean --onedir --console --name MountainHeightmap mountain_heightmap.py
-```
-
-The program is in `dist\MountainHeightmap\` (`MountainHeightmap.exe` plus its `_internal` folder). Release 1.0.1 was built with Python 3.15, NumPy 2.5.5 and PyInstaller 6.22.3.
 
 ## How Community Shaders reads the heightmap
 
