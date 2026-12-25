@@ -27,7 +27,7 @@ If you unpacked a downloaded zip with Windows Explorer and MO2 does not load the
 
 ## Use as a program
 
-Needs Python 3.9+ and NumPy (`pip install -r requirements.txt`), or the prebuilt `MountainHeightmap.exe` from the Nexus page.
+Needs Python 3.9+ and NumPy (`pip install -r requirements.txt`), or the prebuilt `MountainHeightmap.exe` from the Nexus page. The prebuilt exe is still version 1.0.1 and works with xLODGen + DynDOLOD only: for EasyLod use the MO2 plugin or the Python script.
 
 ```
 python mountain_heightmap.py --output "<MO2>\mods\Mountain Heightmap - Output" --dyndolod "<DynDOLOD folder>"
