@@ -15,13 +15,16 @@ import traceback
 from pathlib import Path
 
 import mobase
-from PyQt6.QtCore import QThread, pyqtSignal
+from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QIcon
-from PyQt6.QtWidgets import QFileDialog, QMessageBox, QProgressDialog
+from PyQt6.QtWidgets import (QDialog, QDialogButtonBox, QFileDialog, QLabel, QListWidget, QListWidgetItem, QMessageBox,
+                             QProgressDialog, QVBoxLayout)
 
 NAME = 'Mountain Heightmap Generator'
 LIB = Path(__file__).parent / 'lib'  # bundled NumPy
-VR = 'Skyrim VR'  # MO2's name of the game
+TITLES = {'tamriel': 'Skyrim', 'dlc2solstheimworld': 'Solstheim', 'dlc01falmervalley': 'Forgotten Vale',
+          'dlc01soulcairn': 'Soul Cairn', 'dlc2apocryphaworld': 'Apocrypha', 'vyn': 'Enderal'}
+GAMES = ['Skyrim Special Edition', 'Skyrim VR', 'Enderal Special Edition']  # MO2's names
 PYTHON = (3, 12)  # the one the bundled NumPy is built for
 
 
@@ -31,7 +34,7 @@ class Cancelled(Exception):
 
 class LoadOrder:
     """Loose files of the MO2 load order in the folders the generator reads: a stand-in for its scan()."""
-    def __init__(self, organizer, root, world, output_mod):
+    def __init__(self, organizer, root, worlds, output_mod):
         self.root = root
         self.origins = {}  # real path (lower case) -> mods that provide the file, winner first
         plugins = []
@@ -40,7 +43,8 @@ class LoadOrder:
             if path:
                 plugins.append((name, Path(path), False))
         self.folders = {'': plugins}
-        for folder in ('lodlite', f'meshes/terrain/{world}', f'meshes/terrain/{world}/objects', 'textures/heightmaps'):
+        lod = [f'meshes/terrain/{world}{sub}' for world in worlds for sub in ('', '/objects')]
+        for folder in ('lodlite', 'textures/heightmaps', *lod):
             self._add(organizer, folder, output_mod)
         for sub in organizer.listDirectories('textures/terrain'):
             self._add(organizer, f'textures/terrain/{Path(sub).name}', output_mod)
@@ -72,12 +76,14 @@ class LoadOrder:
 
 class Worker(QThread):
     progress = pyqtSignal(int, int)
+    started_world = pyqtSignal(str)
 
-    def __init__(self, core, files, world, out_dir, dyndolod, preview):
+    def __init__(self, core, files, worlds, out_dir, dyndolod, preview):
         super().__init__()
-        self.args = core, files, world, out_dir, dyndolod, preview
+        self.args = core, files, worlds, out_dir, dyndolod, preview
         self.lines = []
-        self.ok = self.cancelled = False
+        self.built = []  # worlds whose heightmap was written
+        self.cancelled = False
         self.stop = False
 
     def _tick(self, done, total):
@@ -86,17 +92,22 @@ class Worker(QThread):
         self.progress.emit(done, total)
 
     def run(self):
-        core, files, world, out_dir, dyndolod, preview = self.args
+        core, files, worlds, out_dir, dyndolod, preview = self.args
         log = self.lines.append
-        try:
-            log(f'{NAME} {core.VERSION} (MO2 plugin)')
-            refs = core.find_refs(files.root, world, dyndolod, log)
-            self.ok = core.build_world(files.root, world, out_dir, False, preview, log, refs=refs,
-                                       progress=self._tick)
-        except Cancelled:
-            self.cancelled = True
-        except Exception:
-            log(traceback.format_exc())
+        log(f'{NAME} {core.VERSION} (MO2 plugin)')
+        for n, world in enumerate(worlds, 1):
+            self.started_world.emit(f'{world} ({n} of {len(worlds)})' if len(worlds) > 1 else world)
+            try:
+                # the DynDOLOD folder is only for the worlds that EasyLod has no list of
+                refs = core.find_refs(files.root, world, None if core.find_ring(world, files.root) else dyndolod, log)
+                if core.build_world(files.root, world, out_dir, False, preview, log, refs=refs, progress=self._tick):
+                    self.built.append(world)
+            except Cancelled:
+                self.cancelled = True
+                return
+            except Exception as e:  # the other worlds can still be built
+                log(f'[{world}] ERROR: {type(e).__name__}: {e}')
+                log(traceback.format_exc())
 
 
 class MountainHeightmapTool(mobase.IPluginTool):
@@ -124,17 +135,18 @@ class MountainHeightmapTool(mobase.IPluginTool):
         return 'Bakes the mountains of your LOD into the Community Shaders Terrain Shadows heightmap.'
 
     def version(self):
-        return mobase.VersionInfo('1.2.0')
+        return mobase.VersionInfo('1.3.0')
 
     def requirements(self):
-        return [mobase.PluginRequirementFactory.gameDependency(['Skyrim Special Edition', VR])]
+        return [mobase.PluginRequirementFactory.gameDependency(GAMES)]
 
     def settings(self):
         return [
-            mobase.PluginSetting('world', 'Worldspace editor ID', 'Tamriel'),
+            mobase.PluginSetting('world', 'Worldspace editor ID, or several separated by ; - for example '
+                                          'Tamriel;DLC2SolstheimWorld;Sovngarde', 'Tamriel'),
             mobase.PluginSetting('output_mod', 'Name of the mod the heightmap is written to',
                                  'Mountain Heightmap - Output'),
-            mobase.PluginSetting('dyndolod', 'DynDOLOD folder, used to leave buildings out of the map '
+            mobase.PluginSetting('dyndolod', 'Folder of the DynDOLOD program (not its output), used to leave buildings out of the map '
                                              '(not needed with EasyLod)', ''),
             mobase.PluginSetting('preview', 'Also write a grayscale PNG of the heightmap', False),
         ]
@@ -164,14 +176,68 @@ class MountainHeightmapTool(mobase.IPluginTool):
             sys.path.append(str(LIB))
         return importlib.import_module('.mountain_heightmap', __package__)
 
-    def _ask_dyndolod(self, core, world):
+    def _worlds_with_lod(self, core, files, saved):
+        """Worldspaces that have terrain LOD, the main one first, spelled like their editor IDs."""
+        names = [name for name, _f, d in core.scan(core.ci_dir(files.root, 'meshes', 'terrain') or files.root) if d]
+        # folders are often lower case, but Community Shaders compares the names case-sensitively
+        ids = {w.lower(): w for w in saved}
+        ids.update({name[:-5].lower(): name[:-5] for name, _f, _d in core.scan(files.root / 'lodlite')
+                    if name.lower().endswith('.ring')})
+        for sub, folder, d in core.scan(files.root / 'textures' / 'terrain'):
+            maps = [core.NAME_RE.match(name) for name, _f, _d in core.scan(folder)] if d else []
+            ids.update({m.group('w').lower(): m.group('w') for m in maps if m})
+        ids[core.default_world.lower()] = core.default_world
+        found = [ids.get(n.lower(), n) for n in names
+                 if core.lod_files(core.ci_dir(files.root, 'meshes', 'terrain', n), n, '.btr')]
+        return sorted(found, key=lambda w: (w != core.default_world, w.lower()))
+
+    def _ask_worlds(self, found, saved):
+        """Worldspaces ticked by the user, None to cancel."""
+        box = QDialog(self._parent)
+        box.setWindowTitle(NAME)
+        layout = QVBoxLayout(box)
+        layout.addWidget(QLabel('Build the heightmap for these worldspaces (found in your LOD):'))
+        listing = QListWidget()
+        ticked = {w.lower() for w in saved}
+        for w in found:
+            item = QListWidgetItem(f'{TITLES[w.lower()]} ({w})' if w.lower() in TITLES else w, listing)
+            item.setData(Qt.ItemDataRole.UserRole, w)
+            item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if w.lower() in ticked else Qt.CheckState.Unchecked)
+        layout.addWidget(listing)
+        layout.addWidget(QLabel('Large worldspaces take one to two minutes each.'))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        build = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        build.setText('Build')
+        buttons.accepted.connect(box.accept)
+        buttons.rejected.connect(box.reject)
+        layout.addWidget(buttons)
+
+        def chosen():
+            items = [listing.item(n) for n in range(listing.count())]
+            return [i.data(Qt.ItemDataRole.UserRole) for i in items if i.checkState() == Qt.CheckState.Checked]
+
+        listing.itemChanged.connect(lambda _item: build.setEnabled(bool(chosen())))
+        build.setEnabled(bool(chosen()))
+        box.resize(420, 380)
+        accepted = box.exec()
+        worlds = chosen()
+        box.deleteLater()
+        return worlds if accepted else None
+
+    def _ask_dyndolod(self, core, worlds):
         """DynDOLOD folder to use, '' to keep buildings in the map, None to cancel."""
+        def has_list(path):  # of one of the worlds at least: the log names those without
+            return any(core.find_export(path, world, Path(path)) for world in worlds)
+
         path = str(self._setting('dyndolod') or '')
-        if path and core.find_export(path, world, Path(path)):
+        if path and has_list(path):
             return path
         box = QMessageBox(QMessageBox.Icon.Question, NAME,
-                          'No EasyLod output is active, and the DynDOLOD folder is not known.\n\n'
-                          'The generator needs one of them to leave buildings out of the map.', parent=self._parent)
+                          f'No EasyLod list was found for {", ".join(worlds)}, and the DynDOLOD folder is not known.\n\n'
+                          'The generator needs one of them to leave buildings out of the map.\n\n'
+                          'Choose the folder of the DynDOLOD program itself, the one with DynDOLODx64.exe - '
+                          'not the DynDOLOD output.', parent=self._parent)
         choose = box.addButton('Choose DynDOLOD folder...', QMessageBox.ButtonRole.AcceptRole)
         keep = box.addButton('Continue with buildings', QMessageBox.ButtonRole.DestructiveRole)
         box.addButton(QMessageBox.StandardButton.Cancel)
@@ -180,13 +246,16 @@ class MountainHeightmapTool(mobase.IPluginTool):
             return ''
         if box.clickedButton() != choose:
             return None
-        path = QFileDialog.getExistingDirectory(self._parent, 'DynDOLOD folder')
-        if not path:
-            return None
-        if not core.find_export(path, world, Path(path)):
-            QMessageBox.warning(self._parent, NAME, f'LODGen_{core.export_modes[0]}_Export_{world}.txt was not found in\n{path}\n\n'
-                                                    'Generate object LOD with DynDOLOD first.')
-            return None
+        while True:
+            path = QFileDialog.getExistingDirectory(self._parent, 'Folder with DynDOLODx64.exe (not the output)', path)
+            if not path:
+                return None
+            if has_list(path):
+                break
+            QMessageBox.warning(self._parent, NAME,
+                                f'Edit Scripts\\Export\\LODGen_{core.export_modes[0]}_Export_{worlds[0]}.txt was not found '
+                                f'in\n{path}\n\nChoose the folder of the DynDOLOD program, the one with DynDOLODx64.exe, '
+                                'not the DynDOLOD output. DynDOLOD writes this file there when it generates object LOD.')
         self._organizer.setPluginSetting(NAME, 'dyndolod', path)
         return path
 
@@ -198,24 +267,37 @@ class MountainHeightmapTool(mobase.IPluginTool):
         except ImportError as e:
             QMessageBox.critical(self._parent, NAME, str(e))
             return
-        world = str(self._setting('world') or 'Tamriel')
+        core.set_game(self._organizer.managedGame().gameName())
+        worlds = core.parse_worlds(str(self._setting('world') or ''))
+        if not worlds or [w.lower() for w in worlds] == ['tamriel']:  # the setting was not changed
+            worlds = [core.default_world]
         output_mod = str(self._setting('output_mod') or 'Mountain Heightmap - Output')
         root = Path(self._organizer.managedGame().dataDirectory().absolutePath())
-        files = LoadOrder(self._organizer, root, world, output_mod)
+        folders = [Path(d).name for d in self._organizer.listDirectories('meshes/terrain')]
+        known = {f.lower() for f in folders}
+        files = LoadOrder(self._organizer, root, folders + [w for w in worlds if w.lower() not in known], output_mod)
         core.scan = files.scan
-        core.set_vr(self._organizer.managedGame().gameName() == VR)
+        found = self._worlds_with_lod(core, files, worlds)
+        if found:  # without any LOD the build itself explains what is missing
+            worlds = self._ask_worlds(found, worlds)
+            if worlds is None:
+                return
+            self._organizer.setPluginSetting(NAME, 'world', ';'.join(worlds))
 
         dyndolod = None
-        if core.find_ring(world, root) is None:
-            dyndolod = self._ask_dyndolod(core, world)
+        unlisted = [w for w in worlds if core.find_ring(w, root) is None
+                    and core.lod_files(core.ci_dir(root, 'meshes', 'terrain', w), w, '.btr')]
+        if unlisted:
+            dyndolod = self._ask_dyndolod(core, unlisted)
             if dyndolod is None:
                 return
         # what our map has to override; looked up before the build, while the paths are known
-        rivals = {o for f in core.existing_heightmaps(root, world) for o in files.origins.get(str(f).lower(), [])}
+        rivals = {w: {o for f in core.existing_heightmaps(root, w) for o in files.origins.get(str(f).lower(), [])}
+                  for w in worlds}
 
         tmp = Path(tempfile.mkdtemp(prefix='MountainHeightmap_'))
         try:
-            worker = self._worker = Worker(core, files, world, tmp, dyndolod, bool(self._setting('preview')))
+            worker = self._worker = Worker(core, files, worlds, tmp, dyndolod, bool(self._setting('preview')))
             box = QProgressDialog('Building the heightmap from your LOD...', 'Cancel', 0, 0, self._parent)
             box.setWindowTitle(NAME)
             box.setModal(True)
@@ -230,6 +312,7 @@ class MountainHeightmapTool(mobase.IPluginTool):
             def cancel():
                 worker.stop = True
             worker.progress.connect(tick)
+            worker.started_world.connect(lambda w: box.setLabelText(f'Building the heightmap from your LOD: {w}'))
             worker.finished.connect(box.accept)
             box.canceled.connect(cancel)
             worker.start()
@@ -239,17 +322,18 @@ class MountainHeightmapTool(mobase.IPluginTool):
             if worker.cancelled:
                 return
             log = '\n'.join(worker.lines)
-            if not worker.ok:
+            if not worker.built:
                 QMessageBox.critical(self._parent, NAME, log)
                 return
-            self._install(core, tmp, world, output_mod, rivals - {output_mod}, log)
+            above = set().union(*(rivals[w] for w in worker.built)) - {output_mod}
+            self._install(core, tmp, worker.built, output_mod, above, log)
         except OSError as e:
             QMessageBox.critical(self._parent, NAME, f'The heightmap could not be written:\n{e}')
         finally:
             self._worker = None
             shutil.rmtree(tmp, ignore_errors=True)
 
-    def _install(self, core, tmp, world, output_mod, rivals, log):
+    def _install(self, core, tmp, worlds, output_mod, rivals, log):
         """Move the result into the output mod (created on the first run) and enable it."""
         mods = self._organizer.modList()
         mod = mods.getMod(output_mod) or self._organizer.createMod(mobase.GuessedString(output_mod))
@@ -261,9 +345,9 @@ class MountainHeightmapTool(mobase.IPluginTool):
         new = {f.name.lower() for f in (tmp / maps).iterdir()}
         for f in (tmp / maps).iterdir():
             shutil.copyfile(f, target / maps / f.name)
-        for f in list((target / maps).iterdir()):  # our older maps of this world under another name
+        for f in list((target / maps).iterdir()):  # our older maps of these worlds under another name
             m = core.NAME_RE.match(f.name)
-            if m and m.group('w').lower() == world.lower() and f.name.lower() not in new:
+            if m and m.group('w').lower() in map(str.lower, worlds) and f.name.lower() not in new:
                 f.unlink()
         for f in tmp.glob('*.png'):
             shutil.copyfile(f, target / f.name)
@@ -272,12 +356,14 @@ class MountainHeightmapTool(mobase.IPluginTool):
 
         def finish():
             mods.setActive(output_mod, True)
-            text = f'The heightmap for {world} is ready in the mod "{output_mod}".'
+            text = f'The heightmap for {", ".join(worlds)} is ready in the mod "{output_mod}".'
             above = [r for r in rivals if mods.priority(r) > mods.priority(output_mod)]
             if above:
                 text += ('\n\nIt is overwritten by: ' + ', '.join(sorted(above))
                          + f'.\nMove "{output_mod}" below it in the left pane.')
-            warnings = [line for line in log.splitlines() if 'WARNING' in line or 'buildings stay' in line]
+            marks = ('WARNING', 'ERROR', 'buildings stay', 'Skipped.')
+            warnings = [line for line in log.splitlines() if any(m in line for m in marks)
+                        and ('buildings stay' not in line or line[1:].split(']')[0] in worlds)]
             QMessageBox.information(self._parent, NAME, '\n\n'.join([text] + warnings))
         self._organizer.onNextRefresh(finish, False)
         self._organizer.refresh()

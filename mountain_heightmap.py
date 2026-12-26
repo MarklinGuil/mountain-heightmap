@@ -35,8 +35,9 @@ from pathlib import Path
 
 import numpy as np
 
-VERSION = '1.2.0'
-ERODE = 0  # texels; see erode(). 2 fixed self-shadowed towers but cut distant mountain shadows (tested in game)
+VERSION = '1.3.0'
+ERODE = 1  # texels; see shrink()
+SLACK = 200.0  # units; see shrink(). Must stay below the 256 units that CS lowers its shadows by (SelfShadowBias)
 CELL = 4096.0
 STEP = 128.0
 ZFULL = 32767 * 8.0
@@ -197,6 +198,19 @@ def erode(a, rad):
     return out
 
 
+def shrink(obj, land, rad):
+    """Landscape with the objects on it, their steep sides pulled in by rad texels.
+
+    A texel holds one height, the highest: at a cliff that is its top, so Community Shaders would put the whole
+    face below it in shadow even with the sun shining on it. CS forgives 256 units (SelfShadowBias), so up to
+    SLACK of the height taken away is given back: that keeps ridges, and the shadows they cast far away, higher."""
+    full = np.maximum(land, obj)
+    if rad <= 0:
+        return full
+    low = np.maximum(land, erode(obj, rad))
+    return np.maximum(low, np.minimum(full, low + SLACK))
+
+
 def write_dds_r16(path, a):
     h, w = a.shape
     hdr = struct.pack('<4sIIIIIII44x', b'DDS ', 124, 0x1 | 0x2 | 0x4 | 0x8 | 0x1000 | 0x20000, h, w, w * 2, 0, 1)
@@ -218,13 +232,25 @@ def write_png_gray(path, a8):
 
 
 # ---------------------------------------------------------------- data lookup
+VR, ENDERAL = 'Skyrim VR', 'Enderal Special Edition'  # as MO2 names the games
 export_modes = ('SSE',)  # game modes in the names of DynDOLOD's export files, preferred one first
+default_world = 'Tamriel'
 
 
-def set_vr(vr):
-    """DynDOLOD names its files after its game mode: SSE, or TES5VR for Skyrim VR."""
-    global export_modes
-    export_modes = ('TES5VR', 'SSE') if vr else ('SSE',)
+def set_game(name):
+    """DynDOLOD names its files after its game mode: SSE, TES5VR or EnderalSE. Enderal's main world is Vyn."""
+    global export_modes, default_world
+    export_modes = {VR: ('TES5VR', 'SSE'), ENDERAL: ('EnderalSE', 'SSE')}.get(name, ('SSE',))
+    default_world = 'Vyn' if name == ENDERAL else 'Tamriel'
+
+
+def parse_worlds(text):
+    """Worldspace names from a list separated by ; or , - without repeats."""
+    worlds = {}
+    for w in re.split('[;,]', text):
+        if w.strip():
+            worlds.setdefault(w.strip().lower(), w.strip())
+    return list(worlds.values())
 
 
 def find_data_dir(arg):
@@ -326,10 +352,14 @@ def is_natural(mesh):
     return any(p in NATURAL_DIRS for p in parts[:-1]) or any(w in parts[-1] for w in NATURAL_WORDS)
 
 
+def is_tree(mesh):
+    return not {'trees', 'plants'}.isdisjoint(mesh.lower().replace('/', '\\').split('\\')[:-1])
+
+
 class Refs:
     """Positions of all LOD objects from DynDOLOD's LODGen_<mode>_Export_<World>.txt, natural or man-made."""
     def __init__(self, path):
-        xs, ys, nat = [], [], []
+        xs, ys, nat, tree = [], [], [], []
         for line in open(path, encoding='latin1'):
             p = line.rstrip('\n').split('\t')
             if len(p) < 14 or '=' in p[0]:
@@ -339,9 +369,10 @@ class Refs:
             except ValueError:
                 continue
             mesh = p[13] or p[12]
-            xs.append(x); ys.append(y); nat.append(is_natural(mesh))
+            xs.append(x); ys.append(y); nat.append(is_natural(mesh)); tree.append(is_tree(mesh))
         self.xy = np.column_stack([xs, ys]) if xs else np.zeros((0, 2))
         self.natural = np.array(nat, dtype=bool)
+        self.tree = np.array(tree, dtype=bool)
         self.path = path
 
     @classmethod
@@ -377,13 +408,14 @@ class Refs:
         self = cls.__new__(cls)
         self.xy = np.array([r[:2] for r in rows], dtype=float).reshape(-1, 2)
         self.natural = np.array([is_natural(r[2]) for r in rows], dtype=bool)
+        self.tree = np.array([is_tree(r[2]) for r in rows], dtype=bool)
         self.path = path
         self.unresolved = sum(map(len, need.values())) - len(mesh)
         return self
 
     def near(self, x0, y0, x1, y1):
         m = (self.xy[:, 0] >= x0) & (self.xy[:, 0] <= x1) & (self.xy[:, 1] >= y0) & (self.xy[:, 1] <= y1)
-        return self.xy[m], self.natural[m]
+        return self.xy[m], self.natural[m], self.tree[m]
 
 
 def read_models(path, ids):
@@ -449,6 +481,8 @@ def find_export(arg, world, data):
     cands = []
     if arg:
         p = Path(arg)
+        if p.is_file() and p.name.lower().startswith('lodgen_') and p.name.lower() not in map(str.lower, names):
+            p = p.parent  # the list of another world: look for ours beside it
         cands.append(p)
         for name in names:
             cands += [p / name, p / 'Export' / name, p / 'Edit Scripts' / 'Export' / name]
@@ -480,7 +514,8 @@ def components(tris, nv):
 
 
 def drop_buildings(verts, tris, refs):
-    """Triangles of the pieces whose nearest LOD object is man-made are removed."""
+    """Triangles of the pieces whose nearest LOD object is man-made, or a tree right there, are removed.
+    Returns the rest and the number of removed pieces of buildings and of trees."""
     tl = components(tris, len(verts))
     n = tl.max() + 1
     cnt = np.bincount(tl, minlength=n)
@@ -488,18 +523,21 @@ def drop_buildings(verts, tris, refs):
     lo = np.full((n, 2), np.inf); hi = np.full((n, 2), -np.inf)
     for k in range(3):
         np.minimum.at(lo, tl, verts[tris[:, k], :2]); np.maximum.at(hi, tl, verts[tris[:, k], :2])
-    rxy, rnat = refs.near(lo[:, 0].min() - 2048, lo[:, 1].min() - 2048, hi[:, 0].max() + 2048, hi[:, 1].max() + 2048)
+    rxy, rnat, rtree = refs.near(lo[:, 0].min() - 2048, lo[:, 1].min() - 2048, hi[:, 0].max() + 2048, hi[:, 1].max() + 2048)
     if not len(rxy):
-        return tris, 0
+        return tris, 0, 0
     built = np.zeros(n, dtype=bool)
+    trees = np.zeros(n, dtype=bool)
     for a in range(0, n, 256):
         c = cen[a:a + 256]
         d = np.hypot(c[:, None, 0] - rxy[None, :, 0], c[:, None, 1] - rxy[None, :, 1])
         j = d.argmin(1)
-        rad = np.hypot(*(hi[a:a + 256] - lo[a:a + 256]).T) / 2 + 512
-        built[a:a + 256] = (~rnat[j]) & (d[np.arange(len(j)), j] <= rad)
-    keep = ~built[tl]
-    return tris[keep], int(built.sum())
+        rad = np.hypot(*(hi[a:a + 256] - lo[a:a + 256]).T) / 2
+        dist = d[np.arange(len(j)), j]
+        built[a:a + 256] = (~rnat[j]) & (dist <= rad + 512)
+        trees[a:a + 256] = rtree[j] & (dist <= 300) & (rad <= 1000)  # not a mountain that a tree stands on
+    keep = ~(built | trees)[tl]
+    return tris[keep], int(built.sum()), int(trees.sum())
 
 
 # ---------------------------------------------------------------- build
@@ -586,18 +624,21 @@ def build_world(data, world, out_dir, all_objects, preview, log, erode_px=ERODE,
         return False
 
     obj = np.full((g.h, g.w), -np.inf)
-    used = skipped = buildings = large = 0
+    used = skipped = buildings = trees = large = 0
     for _cx, _cy, f in bto:
         for s in read_nif_shapes(f):
             tex = s['tex'].lower()
             landscape_tex = any(wd in tex for wd in OBJ_WORDS)
             large_ref = 'largeref' in s['name'].lower()
             large += large_ref
-            if all_objects or large_ref or landscape_tex:
+            if '\\trees\\' in tex and not all_objects:
+                skipped += 1  # EasyLod marks large 3D trees and logs as large references
+            elif all_objects or large_ref or landscape_tex:
                 tris = s['tris']
                 if refs is not None and not landscape_tex and not all_objects:
-                    tris, nb = drop_buildings(s['verts'], tris, refs)
+                    tris, nb, nt = drop_buildings(s['verts'], tris, refs)
                     buildings += nb
+                    trees += nt
                 g.raster_max(s['verts'], tris, obj); used += 1
             else:
                 skipped += 1
@@ -609,11 +650,10 @@ def build_world(data, world, out_dir, all_objects, preview, log, erode_px=ERODE,
         log(f'[{world}] WARNING: the object LOD marks no large references, so only objects with mountain, rock or cliff '
             f'textures are baked: some mountains or glaciers may be missing.')
 
-    obj = erode(obj, erode_px)
     floor = float(land[valid].min())
     base = np.where(valid, land, floor)
-    raised = np.isfinite(obj) & (obj > base)
-    out = np.where(raised, obj, base)
+    out = shrink(obj, base, erode_px)
+    raised = out > base
 
     if name is None:
         zlo = int(np.floor(out.min() / 8)); zhi = int(np.ceil(out.max() / 8))
@@ -626,7 +666,7 @@ def build_world(data, world, out_dir, all_objects, preview, log, erode_px=ERODE,
     log(f'[{world}] terrain LOD files: {len(btr)}, object LOD files: {len(bto)} '
         f'(shapes used {used}, skipped {skipped})')
     if refs is not None:
-        log(f'[{world}] buildings left out: {buildings} pieces (by {refs.path.name})')
+        log(f'[{world}] left out: {buildings} pieces of buildings, {trees} of trees (by {refs.path.name})')
     if raised.any():
         log(f'[{world}] mountains raise {raised.mean() * 100:.1f}% of the map: median {np.median(rise):.0f}, '
             f'95th percentile {np.percentile(rise, 95):.0f}, max {rise.max():.0f} units')
@@ -656,24 +696,26 @@ def main():
     ap.add_argument('--output', help='output folder: point it at an empty MO2 mod folder '
                                      '(default: "Output" next to this program)')
     ap.add_argument('--world', action='append',
-                    help='worldspace editor ID, can be repeated (default: Tamriel)')
+                    help='worldspace editor ID, or several: "Tamriel;DLC2SolstheimWorld"; can be repeated '
+                         '(default: Tamriel, in Enderal SE: Vyn)')
     ap.add_argument('--all-objects', action='store_true',
                     help='bake every object LOD shape, not only large references and mountain/rock/cliff meshes')
-    ap.add_argument('--dyndolod', help='DynDOLOD folder or its LODGen_SSE_Export_<World>.txt (Skyrim VR: LODGen_TES5VR_...), used to leave '
+    ap.add_argument('--dyndolod', help='DynDOLOD folder or its LODGen_SSE_Export_<World>.txt (LODGen_TES5VR_... in Skyrim VR, LODGen_EnderalSE_... in Enderal), used to leave '
                                        'buildings (towers, walls, forts) out of the map (default: EasyLod\'s own list '
                                        'if its output is enabled, otherwise searched)')
     ap.add_argument('--keep-buildings', action='store_true', help='bake buildings too')
     ap.add_argument('--erode', type=int, default=ERODE,
-                    help=f'shrink baked objects by N texels of 128 units so sunlit walls do not shadow themselves '
+                    help=f'pull the steep sides of baked objects in by N texels of 128 units, so sunlit cliffs do not shadow themselves '
                          f'(default {ERODE})')
     ap.add_argument('--preview', action='store_true', help='also write a grayscale PNG of the result')
     ap.add_argument('--no-pause', action='store_true', help='do not wait for Enter at the end')
     args = ap.parse_args()
 
     data = find_data_dir(args.data)
-    set_vr(any(name.lower() == 'skyrimvr.exe' for name, _f, _d in scan(data.parent)))
+    beside = {name.lower() for name, _f, _d in scan(data.parent)}
+    set_game(VR if 'skyrimvr.exe' in beside else ENDERAL if 'enderal launcher.exe' in beside else '')
     out_dir = Path(args.output) if args.output else here / 'Output'
-    worlds = args.world or ['Tamriel']
+    worlds = parse_worlds(';'.join(args.world or [])) or [default_world]
     lines = []
 
     def log(s):
